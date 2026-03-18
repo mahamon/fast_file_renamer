@@ -100,3 +100,7 @@ export function applyRename(request: ApplyRequest): Promise<ApplyResponse> {
 export function undoLastRename(): Promise<UndoResponse> {
   return invoke("undo");
 }
+
+export function pickFolder(): Promise<string | null> {
+  return invoke("pick_folder");
+}

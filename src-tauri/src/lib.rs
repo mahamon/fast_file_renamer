@@ -208,6 +208,20 @@ struct RenameOperation {
     to: String,
 }
 
+#[derive(Debug, Clone)]
+struct PlannedRename {
+    source: PathBuf,
+    target: PathBuf,
+    temp: PathBuf,
+}
+
+#[tauri::command]
+fn pick_folder() -> Option<String> {
+    rfd::FileDialog::new()
+        .pick_folder()
+        .map(|path| root_path_to_string(&path))
+}
+
 #[tauri::command]
 fn scan(request: ScanRequest) -> Result<ScanResponse, String> {
     let root_path = PathBuf::from(request.root_path.trim());
@@ -242,6 +256,11 @@ fn preview(request: PreviewRequest) -> Result<PreviewResponse, String> {
     let mut entries = request.entries;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
 
+    let source_paths: HashSet<String> = entries
+        .iter()
+        .map(|entry| path_key(&PathBuf::from(&entry.path)))
+        .collect();
+
     let mut rows = Vec::with_capacity(entries.len());
 
     for (index, entry) in entries.iter().enumerate() {
@@ -258,6 +277,7 @@ fn preview(request: PreviewRequest) -> Result<PreviewResponse, String> {
         } else {
             entry.name.clone()
         };
+
         let target_name = build_target_name(
             &source_path,
             &source_name,
@@ -273,9 +293,14 @@ fn preview(request: PreviewRequest) -> Result<PreviewResponse, String> {
         } else {
             PreviewStatus::Ready
         };
+
+        let target_path_key = path_key(&target_path);
         if !issues.is_empty() {
             status = PreviewStatus::Invalid;
-        } else if source_path != target_path && target_path.exists() {
+        } else if source_path != target_path
+            && target_path.exists()
+            && !source_paths.contains(&target_path_key)
+        {
             issues.push("Target already exists on disk.".to_string());
             status = PreviewStatus::Conflict;
         }
@@ -297,50 +322,55 @@ fn preview(request: PreviewRequest) -> Result<PreviewResponse, String> {
 
 #[tauri::command]
 fn apply(request: ApplyRequest, state: tauri::State<AppState>) -> Result<ApplyResponse, String> {
-    let mut applied = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
-    let mut errors = Vec::new();
-    let mut operations = Vec::new();
+    let total = request.rows.len();
+    let actionable_rows: Vec<PreviewRow> = request
+        .rows
+        .into_iter()
+        .filter(PreviewRow::is_ready_to_apply)
+        .collect();
+    let skipped = total.saturating_sub(actionable_rows.len());
 
-    for row in request.rows {
-        if !row.is_ready_to_apply() {
-            skipped += 1;
-            continue;
-        }
+    if actionable_rows.is_empty() {
+        let mut guard = state
+            .last_transaction
+            .lock()
+            .map_err(|_| "Failed to lock transaction state.".to_string())?;
+        *guard = None;
 
-        let source_path = PathBuf::from(&row.source_path);
-        let target_path = PathBuf::from(&row.target_path);
-
-        if !source_path.exists() {
-            failed += 1;
-            errors.push(format!("Source missing: {}", row.source_path));
-            continue;
-        }
-        if target_path.exists() {
-            failed += 1;
-            errors.push(format!("Target already exists: {}", row.target_path));
-            continue;
-        }
-
-        match fs::rename(&source_path, &target_path) {
-            Ok(_) => {
-                applied += 1;
-                operations.push(RenameOperation {
-                    from: row.source_path,
-                    to: row.target_path,
-                });
-            }
-            Err(error) => {
-                failed += 1;
-                errors.push(format!(
-                    "Rename failed for {}: {}",
-                    source_path.to_string_lossy(),
-                    error
-                ));
-            }
-        }
+        return Ok(ApplyResponse {
+            applied: 0,
+            skipped,
+            failed: 0,
+            has_undo: false,
+            errors: Vec::new(),
+        });
     }
+
+    let plans = match build_apply_plan(&actionable_rows) {
+        Ok(plans) => plans,
+        Err(error) => {
+            return Ok(ApplyResponse {
+                applied: 0,
+                skipped,
+                failed: actionable_rows.len(),
+                has_undo: false,
+                errors: vec![error],
+            });
+        }
+    };
+
+    let operations = match execute_two_phase_rename(&plans) {
+        Ok(operations) => operations,
+        Err(error) => {
+            return Ok(ApplyResponse {
+                applied: 0,
+                skipped,
+                failed: actionable_rows.len(),
+                has_undo: false,
+                errors: vec![error],
+            });
+        }
+    };
 
     let has_undo = !operations.is_empty();
     let mut guard = state
@@ -354,11 +384,11 @@ fn apply(request: ApplyRequest, state: tauri::State<AppState>) -> Result<ApplyRe
     };
 
     Ok(ApplyResponse {
-        applied,
+        applied: actionable_rows.len(),
         skipped,
-        failed,
+        failed: 0,
         has_undo,
-        errors,
+        errors: Vec::new(),
     })
 }
 
@@ -675,8 +705,196 @@ fn build_summary(rows: &[PreviewRow]) -> PreviewSummary {
     summary
 }
 
+fn build_apply_plan(rows: &[PreviewRow]) -> Result<Vec<PlannedRename>, String> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let source_keys: HashSet<String> = rows
+        .iter()
+        .map(|row| path_key(&PathBuf::from(&row.source_path)))
+        .collect();
+
+    let mut used_sources = HashSet::new();
+    let mut used_targets = HashSet::new();
+    let mut reserved_paths = source_keys.clone();
+
+    for row in rows {
+        reserved_paths.insert(path_key(&PathBuf::from(&row.target_path)));
+    }
+
+    let mut plans = Vec::with_capacity(rows.len());
+
+    for (index, row) in rows.iter().enumerate() {
+        let source = PathBuf::from(&row.source_path);
+        let target = PathBuf::from(&row.target_path);
+
+        if source == target {
+            continue;
+        }
+        if source.file_name().is_none() || target.file_name().is_none() {
+            return Err("Invalid source or target path in preview rows.".to_string());
+        }
+
+        let source_key = path_key(&source);
+        let target_key = path_key(&target);
+
+        if !used_sources.insert(source_key.clone()) {
+            return Err(format!(
+                "Duplicate source in apply batch: {}",
+                row.source_path
+            ));
+        }
+        if !used_targets.insert(target_key.clone()) {
+            return Err(format!(
+                "Duplicate target in apply batch: {}",
+                row.target_path
+            ));
+        }
+
+        if !source.exists() {
+            return Err(format!("Source missing: {}", row.source_path));
+        }
+        if target.exists() && !source_keys.contains(&target_key) {
+            return Err(format!(
+                "Target already exists outside apply batch: {}",
+                row.target_path
+            ));
+        }
+
+        let temp = generate_temp_path(&source, index, &mut reserved_paths)?;
+        plans.push(PlannedRename {
+            source,
+            target,
+            temp,
+        });
+    }
+
+    Ok(plans)
+}
+
+fn generate_temp_path(
+    source: &Path,
+    salt: usize,
+    reserved_paths: &mut HashSet<String>,
+) -> Result<PathBuf, String> {
+    let Some(parent) = source.parent() else {
+        return Err(format!(
+            "Cannot resolve source parent for {}",
+            source.to_string_lossy()
+        ));
+    };
+    let Some(file_name) = source.file_name() else {
+        return Err(format!(
+            "Cannot resolve source file name for {}",
+            source.to_string_lossy()
+        ));
+    };
+
+    let file_name = file_name.to_string_lossy();
+    for attempt in 0..10_000 {
+        let candidate = parent.join(format!(".file-renamer-tmp-{salt}-{attempt}-{file_name}"));
+        let key = path_key(&candidate);
+        if candidate.exists() || reserved_paths.contains(&key) {
+            continue;
+        }
+        reserved_paths.insert(key);
+        return Ok(candidate);
+    }
+
+    Err("Unable to allocate a temporary rename path.".to_string())
+}
+
+fn execute_two_phase_rename(plans: &[PlannedRename]) -> Result<Vec<RenameOperation>, String> {
+    if plans.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut moved_to_temp = 0usize;
+    for plan in plans {
+        if let Err(error) = fs::rename(&plan.source, &plan.temp) {
+            let rollback_errors = rollback_to_sources(&plans[..moved_to_temp]);
+            let rollback_note = if rollback_errors.is_empty() {
+                String::new()
+            } else {
+                format!(" Rollback issues: {}", rollback_errors.join(" | "))
+            };
+            return Err(format!(
+                "Failed while moving source to temp ({} -> {}): {}.{}",
+                plan.source.to_string_lossy(),
+                plan.temp.to_string_lossy(),
+                error,
+                rollback_note
+            ));
+        }
+        moved_to_temp += 1;
+    }
+
+    for plan in plans {
+        if let Err(error) = fs::rename(&plan.temp, &plan.target) {
+            let rollback_errors = rollback_to_sources(plans);
+            let rollback_note = if rollback_errors.is_empty() {
+                String::new()
+            } else {
+                format!(" Rollback issues: {}", rollback_errors.join(" | "))
+            };
+            return Err(format!(
+                "Failed while committing temp to target ({} -> {}): {}.{}",
+                plan.temp.to_string_lossy(),
+                plan.target.to_string_lossy(),
+                error,
+                rollback_note
+            ));
+        }
+    }
+
+    Ok(plans
+        .iter()
+        .map(|plan| RenameOperation {
+            from: root_path_to_string(&plan.source),
+            to: root_path_to_string(&plan.target),
+        })
+        .collect())
+}
+
+fn rollback_to_sources(plans: &[PlannedRename]) -> Vec<String> {
+    let mut errors = Vec::new();
+
+    for plan in plans.iter().rev() {
+        if plan.source.exists() {
+            continue;
+        }
+
+        let rollback_result = if plan.temp.exists() {
+            fs::rename(&plan.temp, &plan.source)
+        } else if plan.target.exists() {
+            fs::rename(&plan.target, &plan.source)
+        } else {
+            errors.push(format!(
+                "No rollback candidate exists for {}",
+                plan.source.to_string_lossy()
+            ));
+            continue;
+        };
+
+        if let Err(error) = rollback_result {
+            errors.push(format!(
+                "Failed to rollback {}: {}",
+                plan.source.to_string_lossy(),
+                error
+            ));
+        }
+    }
+
+    errors
+}
+
 fn root_path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn path_key(path: &Path) -> String {
+    root_path_to_string(path).to_lowercase()
 }
 
 pub fn run() {
@@ -692,7 +910,13 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![scan, preview, apply, undo])
+        .invoke_handler(tauri::generate_handler![
+            pick_folder,
+            scan,
+            preview,
+            apply,
+            undo
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -700,6 +924,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn applies_rules_and_keeps_file_extension() {
@@ -768,5 +993,43 @@ mod tests {
     fn validates_windows_reserved_names() {
         let issues = validate_target_name("con.txt");
         assert!(!issues.is_empty());
+    }
+
+    #[test]
+    fn two_phase_rename_supports_swap() {
+        let temp = tempdir().expect("tempdir should be created");
+        let path_a = temp.path().join("a.txt");
+        let path_b = temp.path().join("b.txt");
+
+        fs::write(&path_a, "left").expect("write a");
+        fs::write(&path_b, "right").expect("write b");
+
+        let rows = vec![
+            PreviewRow {
+                source_path: root_path_to_string(&path_a),
+                source_name: "a.txt".to_string(),
+                target_path: root_path_to_string(&path_b),
+                target_name: "b.txt".to_string(),
+                status: PreviewStatus::Ready,
+                issues: Vec::new(),
+            },
+            PreviewRow {
+                source_path: root_path_to_string(&path_b),
+                source_name: "b.txt".to_string(),
+                target_path: root_path_to_string(&path_a),
+                target_name: "a.txt".to_string(),
+                status: PreviewStatus::Ready,
+                issues: Vec::new(),
+            },
+        ];
+
+        let plans = build_apply_plan(&rows).expect("plan should build");
+        execute_two_phase_rename(&plans).expect("two-phase rename should succeed");
+
+        let final_a = fs::read_to_string(&path_a).expect("read final a");
+        let final_b = fs::read_to_string(&path_b).expect("read final b");
+
+        assert_eq!(final_a, "right");
+        assert_eq!(final_b, "left");
     }
 }
