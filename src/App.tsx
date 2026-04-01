@@ -57,6 +57,10 @@ function resolveTheme(themePreference: ThemePreference): ThemeMode {
   return themePreference === "system" ? systemTheme() : themePreference;
 }
 
+function visiblePreviewRows(rows: PreviewRow[]): PreviewRow[] {
+  return rows.filter((row) => row.status !== "unchanged");
+}
+
 function App() {
   const [themePreference, setThemePreference] = useState<ThemePreference>(() => {
     const stored = window.localStorage.getItem(THEME_KEY);
@@ -71,10 +75,12 @@ function App() {
   );
 
   const [sourcePath, setSourcePath] = useState("");
-  const [recursive, setRecursive] = useState(false);
-  const [includeDirectories, setIncludeDirectories] = useState(false);
+  const [recursive, setRecursive] = useState(true);
+  const includeDirectories = true;
   const [entries, setEntries] = useState<ScannedEntry[]>([]);
   const [previewRows, setPreviewRows] = useState<PreviewRow[]>([]);
+  const [hiddenUnchangedCount, setHiddenUnchangedCount] = useState(0);
+  const [hasPreview, setHasPreview] = useState(false);
   const [rules, setRules] = useState<RenameRules>(defaultRules);
   const [statusMessage, setStatusMessage] = useState("Choose a folder to begin.");
   const [isBusy, setIsBusy] = useState(false);
@@ -108,38 +114,37 @@ function App() {
     const conflicts = previewRows.filter((row) => row.status === "conflict").length;
     const invalid = previewRows.filter((row) => row.status === "invalid").length;
     const ready = previewRows.filter((row) => row.status === "ready").length;
-    const unchanged = previewRows.filter((row) => row.status === "unchanged").length;
 
     return {
       files,
       folders,
       ready,
-      unchanged,
       issues: conflicts + invalid,
       previewed: previewRows.length,
     };
   }, [entries, previewRows]);
 
-  const workflowSteps = [
-    {
-      label: "Source",
-      detail: entries.length > 0 ? `${entries.length} items scanned` : "Pick a folder to scan",
-      active: entries.length > 0,
-    },
-    {
-      label: "Rules",
-      detail: previewRows.length > 0 ? `${metrics.ready} ready after preview` : "Shape the rename plan",
-      active: previewRows.length > 0,
-    },
-    {
-      label: "Apply",
-      detail: metrics.ready > 0 ? `${metrics.ready} changes can be applied` : "Review before commit",
-      active: metrics.ready > 0,
-    },
+  const summaryCards = [
+    { label: "Files", value: metrics.files },
+    { label: "Folders", value: metrics.folders },
+    { label: "Ready", value: metrics.ready },
+    { label: "Issues", value: metrics.issues },
   ];
 
   const updateRules = (updater: (previous: RenameRules) => RenameRules) => {
     setRules((previous) => updater(previous));
+  };
+
+  const scanCurrentSource = async () => {
+    if (!sourcePath.trim()) {
+      throw new Error("Enter a folder path first.");
+    }
+
+    return scanSource({
+      rootPath: sourcePath.trim(),
+      recursive,
+      includeDirectories,
+    });
   };
 
   const handlePickFolder = async () => {
@@ -160,20 +165,13 @@ function App() {
   };
 
   const handleScan = async () => {
-    if (!sourcePath.trim()) {
-      setStatusMessage("Enter a folder path first.");
-      return;
-    }
-
     setIsBusy(true);
     try {
-      const response = await scanSource({
-        rootPath: sourcePath.trim(),
-        recursive,
-        includeDirectories,
-      });
+      const response = await scanCurrentSource();
       setEntries(response.entries);
       setPreviewRows([]);
+      setHiddenUnchangedCount(0);
+      setHasPreview(false);
       setStatusMessage(`Scanned ${response.entries.length} item(s).`);
     } catch (error) {
       setStatusMessage(`Scan failed: ${formatError(error)}`);
@@ -182,19 +180,20 @@ function App() {
     }
   };
 
-  const handlePreview = async (scannedEntries = entries) => {
-    if (scannedEntries.length === 0) {
-      setStatusMessage("Scan files first before creating a preview.");
-      return;
-    }
-
+  const handlePreview = async () => {
     setIsBusy(true);
     try {
+      const scanned = await scanCurrentSource();
+      setEntries(scanned.entries);
+
       const response = await createPreview({
-        entries: scannedEntries,
+        entries: scanned.entries,
         rules,
       });
-      setPreviewRows(response.rows);
+      const visibleRows = visiblePreviewRows(response.rows);
+      setPreviewRows(visibleRows);
+      setHiddenUnchangedCount(response.rows.length - visibleRows.length);
+      setHasPreview(true);
       setStatusMessage(
         `Preview ready: ${response.summary.ready} ready, ${response.summary.conflicts + response.summary.invalid} issue(s).`,
       );
@@ -210,18 +209,17 @@ function App() {
       return;
     }
 
-    const scanned = await scanSource({
-      rootPath: sourcePath.trim(),
-      recursive,
-      includeDirectories,
-    });
+    const scanned = await scanCurrentSource();
     setEntries(scanned.entries);
 
     const preview = await createPreview({
       entries: scanned.entries,
       rules,
     });
-    setPreviewRows(preview.rows);
+    const visibleRows = visiblePreviewRows(preview.rows);
+    setPreviewRows(visibleRows);
+    setHiddenUnchangedCount(preview.rows.length - visibleRows.length);
+    setHasPreview(true);
   };
 
   const handleApply = async () => {
@@ -270,17 +268,14 @@ function App() {
   };
 
   return (
-    <div className="studio-app">
-      <div className="studio-glow studio-glow-top" aria-hidden="true" />
-      <div className="studio-glow studio-glow-bottom" aria-hidden="true" />
-
-      <header className="studio-header">
-        <div className="brand-block">
-          <span className="brand-mark" aria-hidden="true" />
-          <div>
-            <p className="eyebrow">Desktop Rename Workflow</p>
-            <h1>File Renamer</h1>
-          </div>
+    <div className="app-shell">
+      <header className="app-header">
+        <div className="header-copy">
+          <p className="eyebrow">Minimal batch rename</p>
+          <h1>File Renamer</h1>
+          <p className="header-note">
+            Scan a folder, define the rename pattern, review the results, and apply changes.
+          </p>
         </div>
 
         <div className="header-actions">
@@ -296,56 +291,36 @@ function App() {
               <option value="dark">Dark</option>
             </select>
           </label>
-          <button className="ui-button ghost" onClick={handleUndo} disabled={isBusy}>
-            Undo Last
-          </button>
-          <button className="ui-button accent" onClick={() => void handlePreview()} disabled={isBusy}>
-            Create Preview
-          </button>
         </div>
       </header>
 
-      <section className="headline-panel">
-        <div className="headline-copy">
-          <p className="eyebrow">Rethought UI / UX</p>
-          <h2>From folder selection to final rename, the workflow now reads left to right.</h2>
-          <p>
-            Source setup stays anchored, rule composition stays central, and the review stage gets
-            the most space because that is where confidence matters.
-          </p>
-        </div>
-
-        <div className="headline-stats">
-          <div className="metric-card">
-            <span>Previewed</span>
-            <strong>{metrics.previewed}</strong>
-          </div>
-          <div className="metric-card">
-            <span>Ready</span>
-            <strong>{metrics.ready}</strong>
-          </div>
-          <div className="metric-card">
-            <span>Issues</span>
-            <strong>{metrics.issues}</strong>
-          </div>
-        </div>
+      <section className="status-strip">
+        <span className="status-message">{statusMessage}</span>
+        <span className="status-theme">Theme {resolvedTheme}</span>
       </section>
 
-      <section className="status-bar">
-        <span>{statusMessage}</span>
-        <span className="status-theme">Theme: {resolvedTheme}</span>
+      <section className="summary-grid" aria-label="Rename summary">
+        {summaryCards.map((card) => (
+          <article key={card.label} className="summary-card">
+            <span>{card.label}</span>
+            <strong>{card.value}</strong>
+          </article>
+        ))}
       </section>
 
-      <main className="workspace-layout">
-        <aside className="sidebar-column">
-          <article className="panel-card panel-source">
-            <div className="panel-top">
-              <h3>Source Setup</h3>
-              <span className="badge">Step 1</span>
+      <main className="main-layout">
+        <section className="control-column">
+          <article className="panel-card">
+            <div className="section-heading">
+              <div>
+                <p className="eyebrow">Source</p>
+                <h2>Choose folder</h2>
+              </div>
+              <span className="badge">Folders included</span>
             </div>
 
             <label className="field">
-              <span>Folder Path</span>
+              <span>Folder path</span>
               <input
                 value={sourcePath}
                 onChange={(event) => setSourcePath(event.target.value)}
@@ -353,84 +328,37 @@ function App() {
               />
             </label>
 
-            <div className="toggle-group">
-              <label className="toggle-row">
+            <div className="source-options">
+              <label className={`toggle-row toggle-chip${recursive ? " checked" : ""}`}>
                 <input
                   type="checkbox"
                   checked={recursive}
                   onChange={(event) => setRecursive(event.target.checked)}
                 />
-                Recursive scan
-              </label>
-              <label className="toggle-row">
-                <input
-                  type="checkbox"
-                  checked={includeDirectories}
-                  onChange={(event) => setIncludeDirectories(event.target.checked)}
-                />
-                Include directories
+                Include Subfolder
               </label>
             </div>
+
+            <p className="panel-note">Folders are always included in the scan results.</p>
 
             <div className="stack-actions">
               <button className="ui-button ghost" onClick={() => void handlePickFolder()} disabled={isBusy}>
                 Choose Folder
               </button>
-              <button className="ui-button accent" onClick={handleScan} disabled={isBusy}>
+              <button className="ui-button subtle" onClick={handleScan} disabled={isBusy}>
                 {isBusy ? "Working..." : "Scan Source"}
               </button>
             </div>
           </article>
 
-          <article className="panel-card panel-progress">
-            <div className="panel-top">
-              <h3>Workflow</h3>
-              <span className="badge subtle">Live</span>
-            </div>
-            <ul className="step-list">
-              {workflowSteps.map((step, index) => (
-                <li key={step.label} className={`step-item${step.active ? " active" : ""}`}>
-                  <span className="step-index">{index + 1}</span>
-                  <div>
-                    <strong>{step.label}</strong>
-                    <p>{step.detail}</p>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </article>
-
-          <article className="panel-card panel-session">
-            <div className="panel-top">
-              <h3>Session</h3>
-              <span className="badge subtle">Now</span>
-            </div>
-            <dl className="session-grid">
+          <article className="panel-card">
+            <div className="section-heading">
               <div>
-                <dt>Files</dt>
-                <dd>{metrics.files}</dd>
-              </div>
-              <div>
-                <dt>Folders</dt>
-                <dd>{metrics.folders}</dd>
-              </div>
-              <div>
-                <dt>Unchanged</dt>
-                <dd>{metrics.unchanged}</dd>
-              </div>
-            </dl>
-          </article>
-        </aside>
-
-        <section className="rules-column">
-          <article className="panel-card panel-rules">
-            <div className="panel-top">
-              <div>
-                <h3>Rule Composer</h3>
-                <p className="panel-note">Build transformations in the order they should happen.</p>
+                <p className="eyebrow">Rules</p>
+                <h2>Rename setup</h2>
               </div>
               <button className="ui-button ghost small" onClick={() => setRules(defaultRules)} disabled={isBusy}>
-                Reset Rules
+                Reset
               </button>
             </div>
 
@@ -462,23 +390,6 @@ function App() {
                 />
               </label>
               <label className="field">
-                <span>Case Transform</span>
-                <select
-                  value={rules.caseTransform}
-                  onChange={(event) =>
-                    updateRules((previous) => ({
-                      ...previous,
-                      caseTransform: event.target.value as CaseTransform,
-                    }))
-                  }
-                >
-                  <option value="none">None</option>
-                  <option value="lower">Lowercase</option>
-                  <option value="upper">Uppercase</option>
-                  <option value="title">Title Case</option>
-                </select>
-              </label>
-              <label className="field">
                 <span>Prefix</span>
                 <input
                   value={rules.prefix}
@@ -504,28 +415,32 @@ function App() {
                   placeholder="-2026"
                 />
               </label>
-              <label className="toggle-tile">
-                <input
-                  type="checkbox"
-                  checked={rules.trimWhitespace}
+              <label className="field field-wide">
+                <span>Case transform</span>
+                <select
+                  value={rules.caseTransform}
                   onChange={(event) =>
                     updateRules((previous) => ({
                       ...previous,
-                      trimWhitespace: event.target.checked,
+                      caseTransform: event.target.value as CaseTransform,
                     }))
                   }
-                />
-                <span>Trim repeated spaces</span>
+                >
+                  <option value="none">None</option>
+                  <option value="lower">Lowercase</option>
+                  <option value="upper">Uppercase</option>
+                  <option value="title">Title Case</option>
+                </select>
               </label>
             </div>
 
             <div className="numbering-panel">
-              <div className="panel-top compact-top">
+              <div className="section-heading compact">
                 <div>
-                  <h4>Numbering</h4>
-                  <p className="panel-note">Optional sequence appended after the transformed name.</p>
+                  <p className="eyebrow">Optional</p>
+                  <h3>Numbering</h3>
                 </div>
-                <label className="toggle-row">
+                <label className={`toggle-row toggle-chip${rules.numbering.enabled ? " checked" : ""}`}>
                   <input
                     type="checkbox"
                     checked={rules.numbering.enabled}
@@ -601,40 +516,36 @@ function App() {
         </section>
 
         <section className="preview-column">
-          <article className="panel-card panel-preview">
-            <div className="panel-top">
+          <article className="panel-card preview-panel">
+            <div className="section-heading">
               <div>
-                <h3>Review & Apply</h3>
-                <p className="panel-note">
-                  The preview is the decision surface. Conflicts and invalid names stay visible here.
-                </p>
+                <p className="eyebrow">Preview</p>
+                <h2>Review changes</h2>
               </div>
-              <button className="ui-button accent small" onClick={handleApply} disabled={isBusy}>
-                Apply Rename
-              </button>
+              <div className="stack-actions">
+                <button className="ui-button ghost small" onClick={handleUndo} disabled={isBusy}>
+                  Undo Last
+                </button>
+                <button className="ui-button subtle small" onClick={() => void handlePreview()} disabled={isBusy}>
+                  Create Preview
+                </button>
+                <button className="ui-button accent small" onClick={handleApply} disabled={isBusy}>
+                  Apply Rename
+                </button>
+              </div>
             </div>
 
-            <div className="preview-summary">
-              <div className="summary-card">
-                <span>Ready</span>
-                <strong>{metrics.ready}</strong>
-              </div>
-              <div className="summary-card">
-                <span>Issues</span>
-                <strong>{metrics.issues}</strong>
-              </div>
-              <div className="summary-card">
-                <span>Unchanged</span>
-                <strong>{metrics.unchanged}</strong>
-              </div>
+            <div className="preview-meta">
+              <span>{metrics.previewed} item(s) in preview</span>
+              <span>{hiddenUnchangedCount} unchanged hidden</span>
             </div>
 
             <div className="table-wrap">
               <table aria-label="Rename preview table">
                 <thead>
                   <tr>
-                    <th>Current Name</th>
-                    <th>New Name</th>
+                    <th>Current name</th>
+                    <th>New name</th>
                     <th>Status</th>
                   </tr>
                 </thead>
@@ -657,7 +568,9 @@ function App() {
                   {previewRows.length === 0 ? (
                     <tr>
                       <td colSpan={3} className="empty-row">
-                        No preview yet. Scan a folder, compose the rule set, then generate a preview.
+                        {hasPreview
+                          ? "No pending rename changes. The current rules only produced unchanged items."
+                          : "Create a preview to review the proposed rename results."}
                       </td>
                     </tr>
                   ) : null}
